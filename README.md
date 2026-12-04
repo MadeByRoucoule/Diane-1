@@ -1,58 +1,42 @@
-<div align="center">
-  
-<img src="assets/Diane-1_dark.png" width="80">
+# Diane 1.3.3
 
-# Diane・1
+<img src="assets/Diane-1_dark.png" alt="Diane" width="80">
 
-  
-***A Python application combining a simple neural network and a modern graphical interface <br>for handwritten digit recognition.***
+A terminal laboratory for handwritten digit recognition with a NumPy neural network.
 
-[![Commits](https://img.shields.io/github/commit-activity/t/MadeByRoucoule/Diane-1)](https://github.com/MadeByRoucoule/Diane-1/commits/main/)
-[![Stars](https://img.shields.io/github/stars/MadeByRoucoule/Diane-1?style=social&label=Stars)](https://github.com/MadeByRoucoule/Diane-1)
-</div>
+## Windows
 
-## 🚀 Features
+Install dependencies once from the project directory:
 
-- 🧠 Neural Network: Architecture [64, 16, 10] for classifying digits 0 to 9.
-- 🎨 GUI: Built with customtkinter for an intuitive and modern user experience.
-- ⏳ Real-Time Training: Track progress and estimate remaining time.
-- 📂 Weight Loading: Load pre-trained weights for quick evaluation.
-- 🔧 Installation
-
-
-## 🎭 Clone the repository:
-
-```
-git clone https://github.com/MadeByRoucoule/Diane-1.git
-cd Diane-1
+```powershell
+python -m pip install -r requirements.txt
 ```
 
-## 📦 Install the required dependencies:
+Double-click `Diane.pyw` to launch a new Windows PowerShell window directly, without opening CMD. Python must be installed with the `.pyw` file association enabled. The launcher uses the associated Python installation and keeps PowerShell open after Diane exits.
 
-```
-pip install -r requirements.txt
-```
+Alternatively, from an existing terminal:
 
-## ▶️ Usage
-Start the application:
-
-```
+```powershell
 python main.py
 ```
 
-### Use the interface to:
-<br>✅ Train the model on handwritten digit data.
-<br>✅ Test the model on sample inputs.
-<br>✅ Load saved weights for a quick evaluation.
+## Layout
 
-## 📁 Project Structure
-<br>📌 main.py – Main entry point initializing the neural network and UI.
-<br>📌 network.py – Defines the neural network and its functions.
-<br>📌 interface.py – Manages the graphical interface using customtkinter.
-<br>📌 data/ – Directory for training and test datasets.
-<br>📌 weights/ – Directory for saving and loading model weights.
+The workspace adapts to the terminal width. At 80 columns and 24 rows or larger, standard screens fit without scrolling. Training displays compact learning curves and a live sample; inference places the sample and digit alongside all ten probabilities. Network and evaluation also use side-by-side panels. Saved models use pagination. Very small terminals retain Page Up / Page Down as a fallback.
 
-## 🤝 Contributing
-Contributions are welcome! Feel free to submit issues and pull requests to improve the project.
+## Controls
 
-[Diane・1]: https://github.com/MadeByRoucoule/Diane-1
+- Up/Down: select an item
+- Left/Right or Tab: switch between navigation and workspace
+- Enter: activate a button or confirm a value
+- Mouse: click a button or menu item
+- Escape: cancel editing or return to navigation
+- Ctrl+C: cancel training or exit
+
+Existing format-2 model files can be placed in `weights/`. The directory is created automatically. The Digits dataset is provided by scikit-learn.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```

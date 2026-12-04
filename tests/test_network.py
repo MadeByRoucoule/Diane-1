@@ -15,9 +15,9 @@ class NetworkTests(unittest.TestCase):
         self.target = np.array([1.0, 0.0])
 
     def test_parameter_shapes(self):
-        self.assertEqual([w.shape for w in self.model.weights], [(3, 4), (4, 2)])
-        self.assertEqual([b.shape for b in self.model.biases], [(4,), (2,)])
-        self.assertTrue(all(np.all(b == 0) for b in self.model.biases))
+        self.assertEqual([weight.shape for weight in self.model.weights], [(3, 4), (4, 2)])
+        self.assertEqual([bias.shape for bias in self.model.biases], [(4,), (2,)])
+        self.assertTrue(all(np.all(bias == 0) for bias in self.model.biases))
 
     def test_softmax(self):
         output = self.model.softmax(np.array([1000.0, 1001.0]))
@@ -29,9 +29,7 @@ class NetworkTests(unittest.TestCase):
         activations, _ = self.model._forward(self.inputs)
         weight_gradients, bias_gradients = self.model._gradients(activations, self.target)
         epsilon = 1e-5
-        for parameters, gradients in (
-            (self.model.weights, weight_gradients), (self.model.biases, bias_gradients)
-        ):
+        for parameters, gradients in ((self.model.weights, weight_gradients), (self.model.biases, bias_gradients)):
             for parameter, gradient in zip(parameters, gradients):
                 for index in np.ndindex(parameter.shape):
                     original = parameter[index]
@@ -83,6 +81,41 @@ class NetworkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.model.load_weights(path)
 
+    def test_batch_gradients_match_sample_mean(self):
+        inputs = np.array([self.inputs, self.inputs * 0.5, self.inputs * 0.2])
+        targets = np.array([self.target, self.target[::-1], self.target])
+        batch = self.model._gradients(self.model._forward(inputs)[0], targets)
+        individual = [self.model._gradients(self.model._forward(sample)[0], expected) for sample, expected in zip(inputs, targets)]
+        for group, gradients in enumerate(batch):
+            for layer, gradient in enumerate(gradients):
+                np.testing.assert_allclose(gradient, np.mean([item[group][layer] for item in individual], axis=0))
+
+    def test_early_stopping_restores_best_parameters(self):
+        data = [(self.inputs, self.target)]
+        validation = [(self.inputs, self.target[::-1])]
+        self.assertTrue(self.model.train_network(data, 20, lambda *args: None, validation_data=validation, patience=2))
+        self.assertTrue(self.model.stopped_early)
+        self.assertEqual(self.model.best_epoch, 1)
+        self.assertEqual(len(self.model.history), 3)
+        self.assertAlmostEqual(self.model.evaluate(validation)['loss'], self.model.history[0]['validation_loss'])
+
+    def test_invalid_batch_size(self):
+        with self.assertRaises(ValueError):
+            self.model.train_network([(self.inputs, self.target)], 1, batch_size=0)
+
+    def test_evaluate(self):
+        metrics = self.model.evaluate([(self.inputs, self.target)], include_confusion=True)
+        self.assertGreater(metrics['loss'], 0)
+        self.assertIn(metrics['accuracy'], (0.0, 1.0))
+        self.assertEqual(metrics['confusion_matrix'].shape, (2, 2))
+
+    def test_reproducible_training(self):
+        other = NeuralNetwork([3, 4, 2], seed=42)
+        samples = [(self.inputs, self.target), (self.inputs * 0.5, self.target[::-1])]
+        for model in (self.model, other):
+            model.train_network(samples, 5, lambda *args: None, batch_size=1)
+        np.testing.assert_array_equal(self.model.compute_output(self.inputs), other.compute_output(self.inputs))
+
     def test_dataset_missing_class_preserves_label(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'data.json'
@@ -94,6 +127,13 @@ class NetworkTests(unittest.TestCase):
     def test_invalid_epochs(self):
         with self.assertRaises(ValueError):
             self.model.train_network([(self.inputs, self.target)], 0)
+
+    def test_forward_details(self):
+        details = self.model.forward_details(self.inputs)
+        self.assertEqual(details['input'].shape, (3,))
+        self.assertEqual(len(details['hidden_activations']), 1)
+        self.assertEqual(details['output'].shape, (2,))
+        self.assertIn(details['prediction'], (0, 1))
 
 
 if __name__ == '__main__':

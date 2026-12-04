@@ -214,11 +214,11 @@ class Interface(ctk.CTk):
     def train_worker(self, dataset, epochs, save_model):
         last_update = 0.0
 
-        def report(progress, epoch, total, eta, loss):
+        def report(progress, epoch, total, eta, metrics):
             nonlocal last_update
             now = time.monotonic()
             if now - last_update >= 0.1 or epoch == total:
-                self.events.put(('progress', (progress, epoch, total, eta, loss)))
+                self.events.put(('progress', (progress, epoch, total, eta, metrics['loss'])))
                 last_update = now
 
         try:

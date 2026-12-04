@@ -1,2 +1,3 @@
-customtkinter
 numpy
+scikit-learn
+prompt-toolkit>=3.0.40,<4

@@ -27,6 +27,9 @@ class NeuralNetwork:
         self.biases = []
         self._lock = threading.RLock()
         self._cancel = threading.Event()
+        self.history = []
+        self.stopped_early = False
+        self.best_epoch = None
         self.setup_network()
 
     @property
@@ -47,7 +50,7 @@ class NeuralNetwork:
             for fan_in, fan_out in zip(self.architecture, self.architecture[1:]):
                 limit = np.sqrt(6.0 / (fan_in + fan_out))
                 self.weights.append(self.rng.uniform(-limit, limit, (fan_in, fan_out)))
-                self.biases.append(np.zeros(fan_out))
+                self.biases.append(np.zeros(fan_out, dtype=np.float64))
 
     @staticmethod
     def sigmoid(values):
@@ -61,8 +64,14 @@ class NeuralNetwork:
 
     @staticmethod
     def cross_entropy(logits, expected):
-        shifted = logits - np.max(logits)
-        return float(np.log(np.exp(shifted).sum()) - np.dot(expected, shifted))
+        logits = np.asarray(logits, dtype=np.float64)
+        expected = np.asarray(expected, dtype=np.float64)
+        if logits.ndim == 1:
+            logits = np.atleast_2d(logits)
+            expected = np.atleast_2d(expected)
+        shifted = logits - np.max(logits, axis=-1, keepdims=True)
+        losses = np.log(np.exp(shifted).sum(axis=-1)) - np.sum(expected * shifted, axis=-1)
+        return float(np.mean(losses))
 
     def _validate_input(self, values):
         values = np.asarray(values, dtype=np.float64)
@@ -111,102 +120,202 @@ class NeuralNetwork:
         return samples, input_dim, num_classes
 
     def _forward(self, inputs):
-        activations = [inputs]
+        activations = [np.asarray(inputs, dtype=np.float64)]
         logits = None
 
         for index, (weights, biases) in enumerate(zip(self.weights, self.biases)):
             logits = activations[-1] @ weights + biases
-            activation = (
-                self.softmax(logits)
-                if index == len(self.weights) - 1
-                else self.sigmoid(logits)
-            )
+            activation = self.softmax(logits) if index == len(self.weights) - 1 else self.sigmoid(logits)
             activations.append(activation)
 
         return activations, logits
 
-    def compute_output(self, inputs):
+    def forward_details(self, inputs):
         with self._lock:
-            activations, _ = self._forward(self._validate_input(inputs))
-            return activations[-1]
+            inputs = self._validate_input(inputs)
+            activations, logits = self._forward(inputs)
+            probabilities = np.asarray(activations[-1], dtype=np.float64)
+            prediction = int(np.argmax(probabilities))
+            return {
+                'input': inputs.copy(),
+                'hidden_activations': [np.asarray(layer, dtype=np.float64).copy() for layer in activations[1:-1]],
+                'output': probabilities.copy(),
+                'logits': np.asarray(logits, dtype=np.float64).copy(),
+                'prediction': prediction,
+                'confidence': float(probabilities[prediction]),
+            }
+
+    def compute_output(self, inputs):
+        return self.forward_details(inputs)['output']
+
+    def predict(self, inputs):
+        return self.forward_details(inputs)['prediction']
 
     def _gradients(self, activations, expected):
+        values = [np.atleast_2d(activation) for activation in activations]
+        expected = np.atleast_2d(expected)
         deltas = [None] * len(self.weights)
-        deltas[-1] = activations[-1] - expected
+        deltas[-1] = values[-1] - expected
 
         for index in range(len(self.weights) - 2, -1, -1):
-            activation = activations[index + 1]
-            deltas[index] = (
-                self.weights[index + 1] @ deltas[index + 1]
-            ) * activation * (1.0 - activation)
+            activation = values[index + 1]
+            deltas[index] = (deltas[index + 1] @ self.weights[index + 1].T) * activation * (1.0 - activation)
 
-        weight_gradients = [
-            np.outer(activations[index], delta)
-            for index, delta in enumerate(deltas)
-        ]
-        return weight_gradients, deltas
+        weight_gradients = [values[index].T @ delta / len(expected) for index, delta in enumerate(deltas)]
+        bias_gradients = [delta.mean(axis=0) for delta in deltas]
+        return weight_gradients, bias_gradients
 
-    def train_network(self, training_data, epochs, progress_callback=None):
+    def _prepare_data(self, data):
+        samples = list(data)
+        if not samples:
+            raise ValueError('Dataset is empty.')
+        inputs, targets = map(lambda values: np.asarray(values, dtype=np.float64), zip(*samples))
+        if inputs.shape != (len(samples), self.architecture[0]) or not np.isfinite(inputs).all():
+            raise ValueError('Invalid dataset inputs.')
+        if (
+            targets.shape != (len(samples), self.architecture[-1])
+            or not np.isfinite(targets).all()
+            or np.any(targets < 0)
+            or not np.allclose(targets.sum(axis=1), 1.0)
+        ):
+            raise ValueError('Invalid dataset targets.')
+        return inputs, targets
+
+    def _metrics(self, inputs, targets):
+        activations, logits = self._forward(inputs)
+        probabilities = np.asarray(activations[-1], dtype=np.float64)
+        predictions = probabilities.argmax(axis=1)
+        expected = targets.argmax(axis=1)
+        accuracy = np.mean(predictions == expected)
+        return {
+            'loss': self.cross_entropy(logits, targets),
+            'accuracy': float(accuracy),
+            'predictions': predictions,
+            'expected': expected,
+        }
+
+    def evaluate(self, data, include_confusion=False):
+        inputs, targets = self._prepare_data(data)
+        with self._lock:
+            metrics = self._metrics(inputs, targets)
+        if include_confusion:
+            matrix = np.zeros((self.architecture[-1], self.architecture[-1]), dtype=int)
+            for expected, predicted in zip(metrics['expected'], metrics['predictions']):
+                matrix[int(expected), int(predicted)] += 1
+            metrics['confusion_matrix'] = matrix
+        return metrics
+
+    def train_network(
+        self,
+        training_data,
+        epochs,
+        progress_callback=None,
+        *,
+        validation_data=None,
+        batch_size=32,
+        patience=None,
+        min_delta=0.0001,
+    ):
         if not isinstance(epochs, int) or epochs <= 0:
             raise ValueError('Epochs must be a positive integer.')
-        samples = [
-            (self._validate_input(inputs), self._validate_target(expected))
-            for inputs, expected in training_data
-        ]
-        if not samples:
-            raise ValueError('Training dataset is empty.')
+        if not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError('Batch size must be a positive integer.')
+        if patience is not None and (not isinstance(patience, int) or patience <= 0):
+            raise ValueError('Patience must be a positive integer or None.')
+        if patience is not None and validation_data is None:
+            raise ValueError('Early stopping requires validation data.')
+        if not np.isfinite(min_delta) or min_delta < 0:
+            raise ValueError('Minimum improvement must be non-negative and finite.')
+        if not np.isfinite(self.learning_rate) or self.learning_rate <= 0:
+            raise ValueError('Learning rate must be positive and finite.')
 
-        start = time.monotonic()
+        inputs, targets = self._prepare_data(training_data)
+        validation = self._prepare_data(validation_data) if validation_data is not None else None
         callback = progress_callback or self.update_progress
+        start = time.monotonic()
+        best_loss = float('inf')
+        reference_loss = float('inf')
+        best_parameters = None
+        stale_epochs = 0
 
         with self._lock:
-            for epoch in range(epochs):
+            self.history = []
+            self.stopped_early = False
+            self.best_epoch = None
+            for epoch in range(1, epochs + 1):
                 if self.cancel_training:
                     return False
-
-                total_loss = 0.0
-                for inputs, expected in samples:
+                order = self.rng.permutation(len(inputs))
+                for offset in range(0, len(inputs), batch_size):
                     if self.cancel_training:
                         return False
-
-                    activations, logits = self._forward(inputs)
-                    total_loss += self.cross_entropy(logits, expected)
-                    weight_gradients, bias_gradients = self._gradients(activations, expected)
-
+                    indices = order[offset:offset + batch_size]
+                    activations, _ = self._forward(inputs[indices])
+                    weight_gradients, bias_gradients = self._gradients(activations, targets[indices])
                     for index in range(len(self.weights)):
                         self.weights[index] -= self.learning_rate * weight_gradients[index]
                         self.biases[index] -= self.learning_rate * bias_gradients[index]
 
-                completed = epoch + 1
-                eta = (time.monotonic() - start) / completed * (epochs - completed)
-                callback(completed / epochs, completed, epochs, eta, total_loss / len(samples))
+                training = self._metrics(inputs, targets)
+                metrics = {'epoch': epoch, 'loss': training['loss'], 'accuracy': training['accuracy']}
+                if validation is not None:
+                    result = self._metrics(*validation)
+                    metrics.update(validation_loss=result['loss'], validation_accuracy=result['accuracy'])
+                    if result['loss'] < best_loss:
+                        best_loss = result['loss']
+                        self.best_epoch = epoch
+                        best_parameters = ([weight.copy() for weight in self.weights], [bias.copy() for bias in self.biases])
+                    if result['loss'] < reference_loss - min_delta:
+                        reference_loss = result['loss']
+                        stale_epochs = 0
+                    else:
+                        stale_epochs += 1
+                    self.stopped_early = patience is not None and stale_epochs >= patience
 
-        return not self.cancel_training
+                self.history.append(metrics)
+                eta = (time.monotonic() - start) / epoch * (epochs - epoch)
+                callback(epoch / epochs, epoch, epochs, eta, metrics.copy())
+                if self.stopped_early:
+                    break
+
+            if self.cancel_training:
+                return False
+            if best_parameters is not None:
+                self.weights, self.biases = best_parameters
+        return True
 
     @staticmethod
-    def update_progress(progress, epoch, epochs, eta, loss):
-        print(f'\r{epoch}/{epochs} | {progress:.1%} | Loss: {loss:.4f} | ETA: {eta:.1f}s', end='', flush=True)
+    def update_progress(progress, epoch, epochs, eta, metrics):
+        print(
+            f"\r{epoch}/{epochs} | Loss: {metrics['loss']:.4f} | Accuracy: {metrics['accuracy']:.1%} | ETA: {eta:.1f}s",
+            end='',
+            flush=True,
+        )
         if epoch == epochs:
             print()
 
     def save_weights(self, filename):
         path = Path(filename)
         path.parent.mkdir(parents=True, exist_ok=True)
-
         with self._lock:
             data = {
                 'format_version': self.FORMAT_VERSION,
                 'architecture': self.architecture,
                 'hidden_activation': 'sigmoid',
                 'output_activation': 'softmax',
-                'weights': [weights.tolist() for weights in self.weights],
-                'biases': [biases.tolist() for biases in self.biases],
+                'learning_rate': self.learning_rate,
+                'weights': [weight.tolist() for weight in self.weights],
+                'biases': [bias.tolist() for bias in self.biases],
             }
-
             temporary_path = None
             try:
                 with tempfile.NamedTemporaryFile(
-                    mode='w', encoding='utf-8', dir=path.parent, delete=False
+                    'w',
+                    dir=path.parent,
+                    prefix=f'.{path.stem}_',
+                    suffix=path.suffix,
+                    delete=False,
+                    encoding='utf-8',
                 ) as file:
                     temporary_path = Path(file.name)
                     json.dump(data, file, allow_nan=False)
