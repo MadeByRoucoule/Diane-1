@@ -1,2 +1,4 @@
-customtkinter
 numpy
+scikit-learn
+prompt-toolkit>=3.0.40,<4
+Pillow>=10,<13
